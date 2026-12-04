@@ -373,6 +373,14 @@ export class PipelineManager {
         // slice, not subarray: sendBinaryAudio sends the whole underlying buffer
         sendBinaryAudio(this._card, wakeWordAudio.slice(i, i + CHUNK), this._binaryHandlerId);
       }
+      // No-pause command (seamless wake): what was said right after the wake
+      // word and not yet processed when it triggered follows it unbroken;
+      // the live audio buffered since the detection comes next.
+      if (opts.post_wake_audio instanceof Int16Array && opts.preserve_audio_buffer) {
+        for (let i = 0; i < opts.post_wake_audio.length; i += CHUNK) {
+          sendBinaryAudio(this._card, opts.post_wake_audio.slice(i, i + CHUNK), this._binaryHandlerId);
+        }
+      }
       if (opts.defer_audio_start && !this._deferredAudioReady) {
         this._card.audio.audioBuffer = [];
         this._card.audio.startSending(() => this._binaryHandlerId);
