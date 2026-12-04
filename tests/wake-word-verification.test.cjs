@@ -180,6 +180,35 @@ test('a rejected wake word goes quietly back to listening', async () => {
   assert.equal(f.calls.restarts, 1);
 });
 
+test('no-pause (seamless) wake: wake word audio, then what followed it, then the live buffer', async () => {
+  const f = await pipelineFixture({ initSaysYes: true });
+  const audio = preRoll(1200);
+  const post = new Int16Array(800).fill(-5);
+  f.card.audio.audioBuffer = ['live'];
+  await f.pipeline.start({
+    start_stage: 'stt', wake_word_phrase: 'Okay Nabu', wake_word_slot: 1,
+    wake_word_audio: audio, post_wake_audio: post, preserve_audio_buffer: true,
+  });
+  const bytes = [];
+  for (const frame of f.sent) bytes.push(...frame.subarray(1));
+  const back = new Int16Array(new Uint8Array(bytes).buffer);
+  assert.equal(back.length, audio.length + post.length);
+  assert.deepEqual([...back.subarray(0, audio.length)], [...audio]);
+  assert.ok([...back.subarray(audio.length)].every(v => v === -5));
+  assert.equal(f.subscribed().wake_word_audio_ms, 1200, 'the boundary is the wake word audio only');
+  assert.equal(f.card.audio.audioBuffer.length, 1, 'the live buffer is kept and sent next');
+  assert.equal(f.calls.sends, 1);
+});
+
+test('no-pause wake without verification sends nothing extra', async () => {
+  const f = await pipelineFixture({ initSaysYes: false });
+  await f.pipeline.start({
+    start_stage: 'stt', wake_word_phrase: 'Okay Nabu', wake_word_slot: 1,
+    wake_word_audio: preRoll(1200), post_wake_audio: new Int16Array(800), preserve_audio_buffer: true,
+  });
+  assert.equal(f.sent.length, 0);
+});
+
 test('stopping the run forgets a pending verdict', async () => {
   const f = await pipelineFixture({ initSaysYes: true });
   await f.pipeline.start(wakeOpts(preRoll(2000)));
@@ -228,6 +257,20 @@ test('a gap between frames starts the pre-roll over', async () => {
   for (let n = 0; n < 20; n++) f.wakeWord._rememberFrame(frame(0), 1000 + n * 80);
   for (let n = 0; n < 14; n++) f.wakeWord._rememberFrame(frame(0), 60000 + n * 80);
   assert.equal(f.wakeWord._takePreRoll().length, 14 * 1280);
+});
+
+test('the audio after the triggering frame is kept for a no-pause command', async () => {
+  const f = await wakeFixture();
+  const w = f.wakeWord;
+  w._frameQueue = [{ buf: new Float32Array(1280).fill(0.5), t: 1 }, { buf: new Float32Array(1280).fill(-0.5), t: 2 }];
+  w._sampleBuf = new Float32Array(4000); w._sampleBuf.fill(0.25, 0, 300); w._sampleBufLen = 300;
+  const out = w._collectPostWakeAudio();
+  assert.equal(out.length, 2560 + 300);
+  assert.equal(out[0], Math.trunc(0.5 * 0x7FFF));
+  assert.equal(out[1280], -0x4000);
+  assert.equal(out[2560], Math.trunc(0.25 * 0x7FFF));
+  w._frameQueue = []; w._sampleBufLen = 0;
+  assert.equal(w._collectPostWakeAudio(), null);
 });
 
 test('less than a second of audio is not offered for verification', async () => {

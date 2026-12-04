@@ -205,6 +205,7 @@ export class WakeWordManager {
     this._preRollPos = 0;
     this._preRollLen = 0;
     this._preRollLastT = 0;
+    this._postWakeAudio = null;
 
     // Stop word state
     this._stopOnlyMode = false;
@@ -967,6 +968,9 @@ export class WakeWordManager {
           if (typeof result.immediateMargin === 'number') triggerBits.push(`margin=${result.immediateMargin.toFixed(3)}`);
           const triggerMeta = triggerBits.length ? `, ${triggerBits.join(', ')}` : '';
           this._log.log('wake-word', `Detected: ${result.model} (score=${result.score.toFixed(3)}${triggerMeta})`);
+          // What was said right after the wake word, not yet processed: kept
+          // so a no-pause command can follow the wake word audio unbroken.
+          this._postWakeAudio = this._collectPostWakeAudio();
           this._frameQueue.length = 0;
           if (isStopModelName(result.model)) {
             await this._onStopDetection();
@@ -1005,6 +1009,28 @@ export class WakeWordManager {
   }
 
   /**
+   * The audio captured after the frame that triggered (frames still queued
+   * for inference and the partial frame being filled), as 16-bit PCM.
+   * @returns {Int16Array|null}
+   */
+  _collectPostWakeAudio() {
+    let total = this._sampleBufLen;
+    for (const frame of this._frameQueue) total += frame.buf.length;
+    if (total === 0) return null;
+    const out = new Int16Array(total);
+    let o = 0;
+    const put = (buf, n) => {
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(-1, Math.min(1, buf[i]));
+        out[o++] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+      }
+    };
+    for (const frame of this._frameQueue) put(frame.buf, frame.buf.length);
+    put(this._sampleBuf, this._sampleBufLen);
+    return out;
+  }
+
+  /**
    * Take the pre-roll (oldest first) as 16-bit PCM, a whole number of
    * milliseconds long, and empty the ring. Null when there is too little.
    * @returns {Int16Array|null}
@@ -1035,6 +1061,8 @@ export class WakeWordManager {
     // The audio that held the wake word, for Home Assistant to verify
     // (used only if the integration says verification is available).
     const wakeWordAudio = this._takePreRoll();
+    const postWakeAudio = this._postWakeAudio || null;
+    this._postWakeAudio = null;
 
     const session = this._session;
 
@@ -1137,6 +1165,7 @@ export class WakeWordManager {
           wake_word_phrase: this.getWakeWordPhrase(modelName),
           wake_word_slot: this.getSlotForModel(modelName),
           wake_word_audio: wakeWordAudio,
+          post_wake_audio: postWakeAudio,
           preserve_audio_buffer: true,
         })
         .catch((e) => {
