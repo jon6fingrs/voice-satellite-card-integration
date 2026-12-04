@@ -1288,6 +1288,7 @@ class VoiceSatelliteEntity(AssistSatelliteEntity):
         extra_system_prompt: str | None = None,
         wake_word_phrase: str | None = None,
         wake_word_slot: int | None = None,
+        wake_word_audio_ms: int | None = None,
     ) -> None:
         """Run a bridged pipeline - relay events back to the card via WS.
 
@@ -1366,6 +1367,13 @@ class VoiceSatelliteEntity(AssistSatelliteEntity):
             end_stage,
         )
 
+        # wake_word_audio_ms is only set when the card's stream starts with
+        # the audio that contained the wake word and Home Assistant (2026.12+,
+        # voice support) can verify it; older versions never see the argument.
+        extra: dict[str, int] = {}
+        if wake_word_audio_ms is not None:
+            extra["wake_word_audio_ms"] = wake_word_audio_ms
+
         try:
             await self.async_accept_pipeline_from_satellite(
                 audio_stream(),
@@ -1374,6 +1382,7 @@ class VoiceSatelliteEntity(AssistSatelliteEntity):
                 ),
                 end_stage=stage_map.get(end_stage, PipelineStage.TTS),
                 wake_word_phrase=wake_word_phrase,
+                **extra,
             )
         finally:
             # Only clear if we're still the active generation - a newer

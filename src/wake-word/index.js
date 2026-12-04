@@ -107,6 +107,24 @@ function formatWakeRuntimeStatus(result) {
 // to "chime then silence").
 const WAKE_DEDUPE_WINDOW_MS = 250;
 
+// ─── Wake word verification (Home Assistant 2026.12+ voice support) ──
+// The audio the detector processed up to and including the frame that
+// triggered is kept, so the run can start with it and Home Assistant's
+// voice support can check the wake word a second time (like the Home
+// Assistant Voice firmware's pre-roll). Only frames that arrive back to
+// back count: a gap (wake word engine paused, tab hidden) starts over, so
+// the pre-roll never splices in audio from before an earlier interaction.
+const PRE_ROLL_MS = 2000;
+const PRE_ROLL_SAMPLES = 16 * PRE_ROLL_MS;
+const PRE_ROLL_MIN_MS = 1000;      // less than this is not worth verifying
+const PRE_ROLL_MAX_GAP_MS = 400;   // frames are 80 ms apart when contiguous
+// With verification on, the chime waits after the dedupe window for Home
+// Assistant's verdict (wake_word-end = confirmed, wake_word-rejected = a
+// false wake: no chime at all), but never longer than this from the
+// detection. Home Assistant itself gives the verifier 2 s.
+const VERDICT_HOLD_MAX_MS = 1500;
+const VERDICT_POLL_MS = 40;
+
 // ─── Detection thresholds ────────────────────────────────────────────
 // microWakeWord models output confidence scores (0-1 via uint8/255).
 // Detection uses sliding window mean > cutoff. The base cutoff comes from
@@ -181,6 +199,12 @@ export class WakeWordManager {
 
     // Runtime compatibility token (cached)
     this._tfweb = null;
+
+    // Pre-roll ring (see PRE_ROLL_MS)
+    this._preRoll = new Float32Array(PRE_ROLL_SAMPLES);
+    this._preRollPos = 0;
+    this._preRollLen = 0;
+    this._preRollLastT = 0;
 
     // Stop word state
     this._stopOnlyMode = false;
@@ -931,6 +955,7 @@ export class WakeWordManager {
         }
         const frame = this._frameQueue.shift();
         const result = await this._inference.processChunk(frame.buf, frame.t);
+        this._rememberFrame(frame.buf, frame.t);
         if (this._framePool.length < MAX_POOL) this._framePool.push(frame.buf);
         if (result.detected) {
           const triggerBits = [];
@@ -959,6 +984,47 @@ export class WakeWordManager {
   }
 
   /**
+   * Keep a processed frame in the pre-roll ring.
+   * @param {Float32Array} buf - one CHUNK_SIZE frame at 16 kHz
+   * @param {number} t - capture time (Date.now())
+   */
+  _rememberFrame(buf, t) {
+    if (this._preRollLen > 0 && (!t || !this._preRollLastT || t - this._preRollLastT > PRE_ROLL_MAX_GAP_MS)) {
+      this._preRollLen = 0;
+      this._preRollPos = 0;
+    }
+    this._preRollLastT = t || 0;
+    const ring = this._preRoll;
+    let src = buf;
+    if (src.length > ring.length) src = src.subarray(src.length - ring.length);
+    const first = Math.min(src.length, ring.length - this._preRollPos);
+    ring.set(src.subarray(0, first), this._preRollPos);
+    if (first < src.length) ring.set(src.subarray(first), 0);
+    this._preRollPos = (this._preRollPos + src.length) % ring.length;
+    this._preRollLen = Math.min(ring.length, this._preRollLen + src.length);
+  }
+
+  /**
+   * Take the pre-roll (oldest first) as 16-bit PCM, a whole number of
+   * milliseconds long, and empty the ring. Null when there is too little.
+   * @returns {Int16Array|null}
+   */
+  _takePreRoll() {
+    const len = this._preRollLen - (this._preRollLen % 16);
+    const ring = this._preRoll;
+    this._preRollLen = 0;
+    this._preRollLastT = 0;
+    if (len < 16 * PRE_ROLL_MIN_MS) return null;
+    const out = new Int16Array(len);
+    const start = (this._preRollPos - len + ring.length) % ring.length;
+    for (let i = 0; i < len; i++) {
+      const v = Math.max(-1, Math.min(1, ring[(start + i) % ring.length]));
+      out[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+    }
+    return out;
+  }
+
+  /**
    * Handle wake word detection - mirrors pipeline handleWakeWordEnd behavior.
    * @param {string} modelName - the model that triggered detection
    */
@@ -966,6 +1032,9 @@ export class WakeWordManager {
     // Stop listening for more wake words
     this._active = false;
     this._pendingWakeActivatedAt = performance.now();
+    // The audio that held the wake word, for Home Assistant to verify
+    // (used only if the integration says verification is available).
+    const wakeWordAudio = this._takePreRoll();
 
     const session = this._session;
 
@@ -1067,6 +1136,7 @@ export class WakeWordManager {
           start_stage: 'stt',
           wake_word_phrase: this.getWakeWordPhrase(modelName),
           wake_word_slot: this.getSlotForModel(modelName),
+          wake_word_audio: wakeWordAudio,
           preserve_audio_buffer: true,
         })
         .catch((e) => {
@@ -1121,6 +1191,7 @@ export class WakeWordManager {
         start_stage: 'stt',
         wake_word_phrase: this.getWakeWordPhrase(modelName),
         wake_word_slot: this.getSlotForModel(modelName),
+        wake_word_audio: wakeWordAudio,
         defer_audio_start: true,
       })
       .catch((e) => {
@@ -1161,7 +1232,7 @@ export class WakeWordManager {
     );
     // Schedule the wake chime (or just an unmute if wake sound is off).
     if (wakeSound) {
-      this._pendingChimeHandle = setTimeout(() => {
+      this._afterDedupeWindow('_pendingChimeHandle', () => {
         this._pendingChimeHandle = null;
         const audio = session.audio;
         // (reactive was already stopped at mute-time above; no-op here)
@@ -1216,12 +1287,12 @@ export class WakeWordManager {
             });
           }
         }, unmuteAfter);
-      }, WAKE_DEDUPE_WINDOW_MS);
+      });
     } else {
       // No wake chime configured. Still defer the unmute by the dedupe
       // window so we have a chance to cancel silently if a duplicate
       // arrives, then unmute so STT records.
-      this._pendingUnmuteHandle = setTimeout(() => {
+      this._afterDedupeWindow('_pendingUnmuteHandle', () => {
         this._pendingUnmuteHandle = null;
         this._setMicTracksMuted(false);
         const audio = session.audio;
@@ -1238,8 +1309,37 @@ export class WakeWordManager {
         if ([State.WAKE_WORD_DETECTED, State.STT].includes(session.currentState)) {
           session.ui.startReactive();
         }
-      }, WAKE_DEDUPE_WINDOW_MS);
+      });
     }
+  }
+
+  /**
+   * Run fn once the dedupe window has passed and, when this run asked Home
+   * Assistant to verify the wake word, once its verdict is in (or after
+   * VERDICT_HOLD_MAX_MS). A confirmed wake chimes as soon as the verdict
+   * arrives; a rejected one is cancelled through cancelPendingChime() while
+   * still waiting here, so a false wake makes no sound. Without verification
+   * this is exactly the single dedupe-window timer it always was.
+   * The pending handle stays in this[handleKey] throughout, so
+   * cancelPendingChime() sees and clears it.
+   * @param {'_pendingChimeHandle'|'_pendingUnmuteHandle'} handleKey
+   * @param {() => void} fn
+   */
+  _afterDedupeWindow(handleKey, fn) {
+    const startedAt = performance.now();
+    const tick = () => {
+      this[handleKey] = null;
+      if (this._session.pipeline?.wakeWordVerdictPending) {
+        const waited = performance.now() - startedAt;
+        if (waited < VERDICT_HOLD_MAX_MS) {
+          this[handleKey] = setTimeout(tick, VERDICT_POLL_MS);
+          return;
+        }
+        this._log.log('wake-word', `No wake word verdict after ${Math.round(waited)}ms - going on`);
+      }
+      fn();
+    };
+    this[handleKey] = setTimeout(tick, WAKE_DEDUPE_WINDOW_MS);
   }
 
   /**

@@ -173,6 +173,35 @@ export function handleWakeWordEnd(mgr, eventData) {
   mgr.card.ui.showBlurOverlay(BlurReason.PIPELINE);
 }
 
+/**
+ * Wake-word-rejected (Home Assistant 2026.12+ voice support): Home
+ * Assistant's second check found no wake word in the audio this run started
+ * with, so it was a false wake. Go back to listening the way a tablet that
+ * lost the cross-satellite dedupe does: without a sound, and without the
+ * chime if it is still held. The run ends on the server by itself.
+ * @param {import('./index.js').PipelineManager} mgr
+ */
+export function handleWakeWordRejected(mgr, eventData) {
+  const reason = eventData?.wake_word_output?.reason || 'unverified';
+  const cancelledPendingChime = !!mgr.card.wakeWord?.cancelPendingChime?.();
+  mgr.log.log(
+    'pipeline',
+    `False wake (${reason}) - ${cancelledPendingChime ? 'cancelled the pending chime, ' : ''}back to listening`,
+  );
+  mgr.card.audio.stopSending?.();
+  mgr.card.audio.stopBuffering?.({ clear: true });
+  mgr.card.wakeWord?.clearPendingWakeLatency?.();
+  mgr.card.ui.hideBlurOverlay(BlurReason.PIPELINE);
+  mgr.card.mediaPlayer.resumeAfterInterrupt();
+  if (INTERACTING_STATES.includes(mgr.card.currentState)) {
+    mgr.card.setState(State.IDLE);
+    mgr.card.chat.clear();
+    mgr.shouldContinue = false;
+    mgr.continueConversationId = null;
+  }
+  mgr.restart(0);
+}
+
 /** @param {import('./index.js').PipelineManager} mgr */
 export function handleSttEnd(mgr, eventData) {
   const text = eventData.stt_output?.text || '';

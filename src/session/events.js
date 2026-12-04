@@ -738,6 +738,7 @@ export function handlePipelineMessage(session, message) {
     case 'run-start': session.pipeline.handleRunStart(eventData); break;
     case 'wake_word-start': session.pipeline.handleWakeWordStart(); break;
     case 'wake_word-end': session.pipeline.handleWakeWordEnd(eventData); break;
+    case 'wake_word-rejected': session.pipeline.handleWakeWordRejected(eventData); break;
     case 'stt-start':
       setState(session, State.STT);
       session.pipeline.armVadWatchdog();

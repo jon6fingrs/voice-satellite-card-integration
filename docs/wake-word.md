@@ -15,6 +15,7 @@ Voice Satellite includes built-in wake word detection that runs entirely in the 
 - [Dual Wake Words and Pipelines](#dual-wake-words-and-pipelines)
 - [Stop Word Interruption](#stop-word-interruption)
 - [Disabled Mode](#disabled-mode)
+- [Wake Word Verification (Home Assistant 2026.12+)](#wake-word-verification-home-assistant-202612)
 
 ## Engines
 
@@ -218,3 +219,12 @@ In Disabled mode:
 - Trigger listening via the [`voice_satellite.wake`](usage.md#voice-satellite-wake-action) action from a dashboard button, automation, or the mini card's mic icon
 
 The mini card keeps its small mic-dot icon visible so users can tap to talk. The full card stays clean - wake it via the action.
+
+## Wake Word Verification (Home Assistant 2026.12+)
+
+Home Assistant 2026.12 added a **Next-generation voice** preview (Settings > System > Labs) with a Voice Support app that checks a satellite's wake word a second time and decides when you have finished speaking. The satellite uses both the same way the Home Assistant Voice firmware does:
+
+- **Finished speaking:** every on-device wake word run already starts at speech-to-text with the satellite's silence setting, so Home Assistant hands it to the app as soon as the preview is on. Nothing to configure.
+- **Second check of the wake word:** the satellite keeps the last 2 seconds of audio the wake word engine processed. After a detection it offers that audio to Home Assistant; only when Home Assistant says it can verify that wake word (the app lists the ones it knows, e.g. "Okay Nabu", "Hey Jarvis", "Hey Mycroft") does the run start with it. The wake chime then waits for the verdict as well as the usual 250 ms dedupe window (at most 1.5 s in all): a confirmed wake chimes as soon as the verdict arrives, and a **false wake makes no sound at all** - the satellite goes straight back to listening, like a tablet that lost the cross-satellite dedupe.
+
+When any piece is missing (Home Assistant before 2026.12, the preview off, no app, a wake word the app doesn't know, the Kiosk Satellite app's native audio path), the satellite sends nothing extra and behaves exactly as before. The browser log shows `Wake word verification on` / `not available` for each wake, with the verdict and how long it took.

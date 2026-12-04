@@ -15,6 +15,7 @@ import { State, INTERACTING_STATES, BlurReason, Timing } from '../constants.js';
 import { getSelectState, getSwitchState } from '../shared/satellite-state.js';
 import { resumeNativeWake } from '../wake-word/native-handoff.js';
 import { subscribePipelineRun, setupReconnectListener } from './comms.js';
+import { sendBinaryAudio } from '../audio/comms.js';
 import { subscribeKioskPipelineRun, nativePipelinePreferred } from './kiosk-transport.js';
 import {
   handleRunStart,
@@ -27,6 +28,7 @@ import {
   handleRunEnd,
   handleError,
   handleVadWatchdog,
+  handleWakeWordRejected,
 } from './events.js';
 
 export class PipelineManager {
@@ -153,6 +155,15 @@ export class PipelineManager {
     // least a dedupe window away).
     this._deferredAudioReady = false;
 
+    // Wake word verification (Home Assistant 2026.12+ voice support): the
+    // run offers the audio that held the wake word; Home Assistant answers
+    // in the init event whether it wants it. Set before the first await so
+    // the wake chime, scheduled right after this call, already sees it.
+    let wakeWordAudio = (opts.wake_word_audio instanceof Int16Array && opts.wake_word_audio.length >= 16)
+      ? opts.wake_word_audio : null;
+    this._wakeVerify = wakeWordAudio ? 'requested' : null;
+    this._wakeVerifyAt = wakeWordAudio ? performance.now() : 0;
+
     if (!connection) {
       throw new Error('No Home Assistant connection available');
     }
@@ -236,6 +247,16 @@ export class PipelineManager {
       }
     }
 
+    // Only a browser-transport speech-to-text run that names its wake word
+    // can carry the wake word audio (the Kiosk Satellite app owns its own).
+    if (wakeWordAudio && (useKiosk || isTextInput || runConfig.start_stage !== 'stt' || !runConfig.wake_word_phrase)) {
+      wakeWordAudio = null;
+      this._wakeVerify = null;
+    }
+    if (wakeWordAudio) {
+      runConfig.wake_word_audio_ms = wakeWordAudio.length / 16;
+    }
+
     // Reset run-start tracking - used to detect stale run-end events
     this._runStartReceived = false;
     this._startStage = runConfig.start_stage;
@@ -260,6 +281,16 @@ export class PipelineManager {
       if (message.type === 'init') {
         this._binaryHandlerId = message.handler_id;
         this._log.log('pipeline', `Init - handler ID: ${message.handler_id}`);
+        if (this._wakeVerify === 'requested') {
+          // An older integration never says yes: the run stays as it was.
+          this._wakeVerify = message.wake_word_audio === true ? 'pending' : null;
+          this._log.log(
+            'pipeline',
+            this._wakeVerify
+              ? `Wake word verification on - sending ${runConfig.wake_word_audio_ms}ms of wake word audio`
+              : 'Wake word verification not available - wake word audio not sent',
+          );
+        }
         resolveInit();
         return;
       }
@@ -329,6 +360,26 @@ export class PipelineManager {
       this._log.log('pipeline', 'Text-input pipeline subscribed - awaiting events (no audio)');
       this._isStreaming = false;
       return;
+    }
+
+    // Verification on: the run's audio starts with the wake word audio, then
+    // carries on with the live microphone. While the wake chime is held the
+    // tracks are muted, so that part is silence; the verifier may need the
+    // moments right after the wake word, so it is sent rather than held back.
+    // Home Assistant skips the wake word audio before speech-to-text.
+    if (wakeWordAudio && this._wakeVerify === 'pending') {
+      const CHUNK = 3200; // 200 ms
+      for (let i = 0; i < wakeWordAudio.length; i += CHUNK) {
+        // slice, not subarray: sendBinaryAudio sends the whole underlying buffer
+        sendBinaryAudio(this._card, wakeWordAudio.slice(i, i + CHUNK), this._binaryHandlerId);
+      }
+      if (opts.defer_audio_start && !this._deferredAudioReady) {
+        this._card.audio.audioBuffer = [];
+        this._card.audio.startSending(() => this._binaryHandlerId);
+        this._isStreaming = true;
+        this._log.log('pipeline', `Handler ID confirmed: ${this._binaryHandlerId} - wake word audio sent, muted audio until the chime`);
+        return;
+      }
     }
 
     if (opts.defer_audio_start) {
@@ -410,8 +461,17 @@ export class PipelineManager {
     this._log.log('pipeline', 'Deferred audio ready before handler ID - audio will start when init arrives');
   }
 
+  /**
+   * Whether the wake chime should keep waiting for Home Assistant's verdict
+   * on the wake word (asked for, or confirmed and not yet answered).
+   */
+  get wakeWordVerdictPending() {
+    return this._wakeVerify === 'requested' || this._wakeVerify === 'pending';
+  }
+
   async stop() {
     this._clearScheduledWork();
+    this._wakeVerify = null;
 
     // Increment generation first - any in-flight start() will see the
     // mismatch after its next await and abort cleanly.
@@ -624,6 +684,13 @@ export class PipelineManager {
   }
 
   handleWakeWordEnd(data) {
+    // Home Assistant confirmed the wake word this run carried (voice
+    // support). Nothing else to do: the held chime goes on by itself.
+    if (this._wakeVerify === 'pending' && this._runStartReceived) {
+      this._wakeVerify = 'accepted';
+      this._log.log('pipeline', `Wake word confirmed by Home Assistant after ${Math.round(performance.now() - this._wakeVerifyAt)}ms`);
+      return;
+    }
     this._clearTokenRefreshTimer();
     if (!this._runStartReceived) {
       this._log.log('pipeline', 'Ignoring stale wake_word-end (no run-start received for this subscription)');
@@ -660,6 +727,17 @@ export class PipelineManager {
       return;
     }
     handleRunEnd(this);
+  }
+
+  handleWakeWordRejected(data) {
+    if (!this._runStartReceived) {
+      this._log.log('pipeline', 'Ignoring stale wake_word-rejected (no run-start received for this subscription)');
+      return;
+    }
+    this._wakeVerify = 'rejected';
+    this._errorReceived = true;
+    this._log.log('pipeline', `Wake word rejected by Home Assistant after ${Math.round(performance.now() - this._wakeVerifyAt)}ms`);
+    handleWakeWordRejected(this, data);
   }
 
   handleError(data) {

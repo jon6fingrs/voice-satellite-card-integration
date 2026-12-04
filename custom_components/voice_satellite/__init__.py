@@ -32,6 +32,7 @@ from .frontend import (
     async_unregister_resource,
 )
 from .settings_store import async_get_panel_settings, async_save_panel_settings
+from .wake_word_verification import wake_word_audio_wanted
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -738,6 +739,11 @@ async def ws_question_answered(
         vol.Optional("extra_system_prompt"): str,
         vol.Optional("wake_word_phrase"): str,
         vol.Optional("wake_word_slot"): vol.All(int, vol.In([1, 2])),
+        # Length of the audio the card holds from just before (and through)
+        # the wake word. The card sends that audio first only if the init
+        # event says so (wake_word_audio: true), i.e. when Home Assistant's
+        # voice support can verify this wake word.
+        vol.Optional("wake_word_audio_ms"): vol.All(int, vol.Range(min=1, max=10000)),
         # Text-input variant: when intent_input is set the run skips the
         # audio queue / binary handler entirely and executes a PipelineInput
         # directly with start_stage=intent. pipeline_id picks a specific
@@ -764,6 +770,18 @@ async def ws_run_pipeline(
     extra_system_prompt = msg.get("extra_system_prompt")
     wake_word_phrase = msg.get("wake_word_phrase")
     wake_word_slot = msg.get("wake_word_slot")
+    wake_word_audio_ms = msg.get("wake_word_audio_ms")
+    if wake_word_audio_ms is not None and not (
+        start_stage == "stt" and wake_word_audio_wanted(hass, wake_word_phrase)
+    ):
+        wake_word_audio_ms = None
+    if msg.get("wake_word_audio_ms") is not None:
+        _LOGGER.debug(
+            "Wake word verification for %s (%s): %s",
+            entity_id,
+            wake_word_phrase,
+            "on" if wake_word_audio_ms is not None else "not available",
+        )
     intent_input = msg.get("intent_input")
     pipeline_id_override = msg.get("pipeline_id")
 
@@ -865,7 +883,11 @@ async def ws_run_pipeline(
         # Send synthetic init event with the handler_id the card needs
         connection.send_event(
             msg["id"],
-            {"type": "init", "handler_id": handler_id},
+            {
+                "type": "init",
+                "handler_id": handler_id,
+                "wake_word_audio": wake_word_audio_ms is not None,
+            },
         )
 
         # Run the pipeline as a background task so it doesn't block HA bootstrap.
@@ -882,6 +904,7 @@ async def ws_run_pipeline(
                 extra_system_prompt=extra_system_prompt,
                 wake_word_phrase=wake_word_phrase,
                 wake_word_slot=wake_word_slot,
+                wake_word_audio_ms=wake_word_audio_ms,
             ),
             name=f"voice_satellite.{entity.satellite_name}_pipeline",
         )
